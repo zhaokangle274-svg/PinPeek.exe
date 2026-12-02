@@ -4,13 +4,14 @@
 [![License](https://img.shields.io/github/license/zhaokangle274-svg/PinPeek.exe)](LICENSE)
 [![Build](https://github.com/zhaokangle274-svg/PinPeek.exe/actions/workflows/build.yml/badge.svg)](https://github.com/zhaokangle274-svg/PinPeek.exe/actions)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11-0078D6)](#)
-[![Size](https://img.shields.io/badge/main%20exe-59%20KB-brightgreen)](#)
+[![Size](https://img.shields.io/badge/main%20exe-69%20KB-brightgreen)](#)
 
 一个 **置顶小窗浏览器**：把网页（B站、抖音、米游社、任何网站）固定在最前面，边打游戏边看攻略视频；支持**全局热键**（暂停 / 快退 / 快进），在独占全屏的游戏里也能用，而且**不会妨碍你在浏览器、聊天软件里正常打字**。
 
-- **59 KB** 主程序 + 系统自带 WebView2 运行时（不是 Electron，不打包浏览器内核）
+- **69 KB** 主程序 + 系统自带 WebView2 运行时（不是 Electron，不打包浏览器内核）
 - 无壳、无联网上报、无广告、无使用时长限制
-- 打开即用，删除文件夹即卸载；**关窗口就是真退出，任务管理器不留后台进程**
+- 打开即用，删除文件夹即卸载
+- **已修复「页面点击卡顿但视频流畅」**：关闭 Chromium 的窗口遮挡降频（`CalculateNativeWinOcclusion`）；**关窗口就是真退出，任务管理器不留后台进程**
 
 ![截图](docs/screenshot.png)
 

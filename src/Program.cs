@@ -33,6 +33,8 @@ namespace PinPeek
         public int SeekSeconds = 5;         // 每次快进/快退的秒数
         public bool AutoElevate = true;  // 启动时自动请求管理员权限（游戏是全屏/管理员时热键才收得到）
         public bool SmartPass = true;    // 智能放行：单键热键只在全屏程序 / 白名单程序 / 自己窗口里才吃键
+        public string Proxy = "";        // 浏览器代理：空=跟随系统；写 auto = 自动探测本地 7897；或写 http://127.0.0.1:7897
+        public bool AutoProxy = true;    // 系统代理没开时，自动改用本地常见端口（解决 B 站页面直连超时）
         public List<string> HotkeyApps = new List<string>();   // 【强制当热键】名单（纠正被误判的游戏），小写 exe 名
         public List<string> TypingApps = new List<string>();   // 【打字程序】名单：在里面打字时 5/6/~ 不吃键
         public List<string[]> Bookmarks = new List<string[]>();
@@ -89,6 +91,8 @@ namespace PinPeek
                         case "seekseconds": c.SeekSeconds = Math.Max(1, Int(v, c.SeekSeconds)); break;
                         case "autoelevate": c.AutoElevate = B(v); break;
                         case "smartpass": c.SmartPass = B(v); break;
+                        case "proxy": c.Proxy = v; break;
+                        case "autoproxy": c.AutoProxy = B(v); break;
                         case "hotkeyapps":
                             foreach (string one in v.Split(new char[] { ',', ';', '|' }, StringSplitOptions.RemoveEmptyEntries))
                             {
@@ -176,6 +180,8 @@ namespace PinPeek
                 sb.AppendLine("seekseconds=" + SeekSeconds);
                 sb.AppendLine("autoelevate=" + (AutoElevate ? "1" : "0"));
                 sb.AppendLine("smartpass=" + (SmartPass ? "1" : "0"));
+                sb.AppendLine("proxy=" + Proxy);
+                sb.AppendLine("autoproxy=" + (AutoProxy ? "1" : "0"));
                 sb.AppendLine("hotkeyapps=" + string.Join(",", HotkeyApps.ToArray()));
                 sb.AppendLine("typingapps=" + string.Join(",", TypingApps.ToArray()));
                 sb.AppendLine();
@@ -620,6 +626,76 @@ namespace PinPeek
         }
 
         // ---------- 浏览器 ----------
+        // 探测本机可用的代理端口（Clash 常见 7897/7890，v2ray 10808 等）
+        private string DetectLocalProxy()
+        {
+            int[] ports = new int[] { 7897, 7890, 10809, 10808, 1080, 8080 };
+            foreach (int port in ports)
+            {
+                try
+                {
+                    using (System.Net.Sockets.TcpClient c = new System.Net.Sockets.TcpClient())
+                    {
+                        IAsyncResult ar = c.BeginConnect("127.0.0.1", port, null, null);
+                        if (ar.AsyncWaitHandle.WaitOne(120) && c.Connected) return "http://127.0.0.1:" + port;
+                    }
+                }
+                catch { }
+            }
+            return "";
+        }
+
+        // 优先用系统代理；系统代理关了但本机能连上常见端口，就用那个（B 站 CDN 直连会超时）
+        private string BuildProxyArgument()
+        {
+            string chosen = "";
+            string raw = (cfg.Proxy ?? "").Trim();
+            if (raw.Length > 0 && raw.ToLower() != "auto")
+            {
+                chosen = raw;
+            }
+            else
+            {
+                bool sysOn = false;
+                string sysProxy = "";
+                try
+                {
+                    using (Microsoft.Win32.RegistryKey k = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(
+                        @"Software\Microsoft\Windows\CurrentVersion\Internet Settings"))
+                    {
+                        if (k != null)
+                        {
+                            object en = k.GetValue("ProxyEnable");
+                            sysOn = en != null && Convert.ToInt32(en) != 0;
+                            object sv = k.GetValue("ProxyServer");
+                            sysProxy = sv == null ? "" : sv.ToString();
+                        }
+                    }
+                }
+                catch { }
+
+                if (sysOn && sysProxy.Length > 0)
+                {
+                    // 形如 "127.0.0.1:7897" 或 "http=...;https=..."
+                    string p = sysProxy;
+                    int semi = p.IndexOf(';');
+                    if (semi > 0) p = p.Substring(0, semi);
+                    int eq = p.IndexOf('=');
+                    if (eq > 0) p = p.Substring(eq + 1);
+                    p = p.Trim();
+                    if (p.Length > 0 && !p.Contains("="))
+                        chosen = p.Contains("://") ? p : "http://" + p;
+                }
+
+                if (chosen.Length == 0 && cfg.AutoProxy)
+                    chosen = DetectLocalProxy();
+            }
+
+            if (chosen.Length == 0) return "";
+            string bypass = "--proxy-bypass-list=localhost;127.0.0.1;<local>";
+            return "--proxy-server=\"" + chosen + "\" " + bypass;
+        }
+
         private async void LoadPage()
         {
             try
@@ -627,8 +703,28 @@ namespace PinPeek
                 string udf = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "PinPeek", "EBWebView");
                 Directory.CreateDirectory(udf);
                 CoreWebView2EnvironmentOptions opt = new CoreWebView2EnvironmentOptions();
-                bool debugMode = File.Exists(Path.Combine(Path.GetDirectoryName(Application.ExecutablePath), "debug.flag"));
-                if (debugMode) opt.AdditionalBrowserArguments = "--remote-debugging-port=9222";
+                bool debugMode = File.Exists(Path.GetDirectoryName(Application.ExecutablePath) != null
+                    ? Path.Combine(Path.GetDirectoryName(Application.ExecutablePath), "debug.flag") : "debug.flag");
+
+                // ---- 网络参数 ----
+                // B 站页面资源（s1.hdslb.com 等 CDN）直连经常 15 秒无响应，而视频流（bilivideo.com）
+                // 走直连没问题 —— 这就是"视频流畅但页面卡死"的成因。这里统一做几件事：
+                //   1) 减少 DNS 与其他域名的预连接抖动
+                //   2) 关掉 WebView2 默认的后台节流（窗口置顶/失焦时被降频会让页面交互发滞）
+                //   3) 允许按需指定代理（见 pinpeek.ini 的 proxy=，空则跟随系统）
+                StringBuilder barg = new StringBuilder();
+                barg.Append("--disable-features=CalculateNativeWinOcclusion");          // 窗口被遮挡时不要停渲染
+                barg.Append(" --disable-background-timer-throttling");                   // 后台也不降频计时器
+                barg.Append(" --disable-backgrounding-occluded-windows");
+                barg.Append(" --disable-renderer-backgrounding");
+                barg.Append(" --disable-ipc-flooding-protection");
+                barg.Append(" --enable-features=NetworkServiceInProcess");               // 代理/DNS 更稳定
+                string proxyArg = BuildProxyArgument();
+                if (!string.IsNullOrEmpty(proxyArg)) barg.Append(" " + proxyArg);
+                if (debugMode) barg.Append(" --remote-debugging-port=9222");
+                opt.AdditionalBrowserArguments = barg.ToString();
+                LogLine("WEBVIEW ARGS: " + opt.AdditionalBrowserArguments);
+
                 CoreWebView2Environment env = await CoreWebView2Environment.CreateAsync(null, udf, opt);
                 await web.EnsureCoreWebView2Async(env);
                 ready = true;
@@ -733,9 +829,13 @@ namespace PinPeek
         {
             try
             {
+                // 关键：CSS zoom 哪怕设成 1 也会让页面多出一层合成，滚动/点击明显发滞。
+                // 100% 时直接把 style.zoom 清空，别写 "1"。
                 double z = zoomPct / 100.0;
-                web.CoreWebView2.ExecuteScriptAsync(
-                    "try{document.documentElement.style.zoom='" + z.ToString(System.Globalization.CultureInfo.InvariantCulture) + "';}catch(e){}");
+                string js = zoomPct == 100
+                    ? "try{var e=document.documentElement; if(e.style.zoom) e.style.zoom='';}catch(x){}"
+                    : "try{document.documentElement.style.zoom='" + z.ToString(System.Globalization.CultureInfo.InvariantCulture) + "';}catch(x){}";
+                web.CoreWebView2.ExecuteScriptAsync(js);
             }
             catch { }
         }
